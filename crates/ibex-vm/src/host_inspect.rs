@@ -560,4 +560,69 @@ debugger;
         let mod_bytes = compile_source("40 + 2; var unused;", &mod_opts).unwrap();
         assert!(vm.run_module(mod_bytes).unwrap().is_undefined());
     }
+
+    #[test]
+    fn host_inspect_is_o1_on_50k_live_cells() {
+        use std::time::Instant;
+
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: 64 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+
+        // Populate 50,000+ live strings promoted into old-gen plus a resolved Promise.
+        run_script(
+            &mut vm,
+            r#"
+globalThis.bag = [];
+for (let i = 0; i < 50000; i++) {
+  globalThis.bag.push("item-" + i + "-payload");
+}
+globalThis.headStr = globalThis.bag[0];
+globalThis.midStr = globalThis.bag[25000];
+globalThis.tailStr = globalThis.bag[49999];
+globalThis.donePromise = Promise.resolve(42);
+"#,
+        );
+
+        let head = run_script(&mut vm, "globalThis.headStr");
+        let mid = run_script(&mut vm, "globalThis.midStr");
+        let tail = run_script(&mut vm, "globalThis.tailStr");
+        let prom = run_script(&mut vm, "globalThis.donePromise");
+
+        // Plant a forged interior StringInlineCell inside a live old-gen string and confirm
+        // O(1) rejection even on a 50k+ cell heap.
+        let wide = run_script(
+            &mut vm,
+            r#"globalThis.wide = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; globalThis.wide"#,
+        );
+        let wide_ptr = wide.as_ptr().unwrap();
+        let forged_interior = Value::from_string(HeapPtr32::new(wide_ptr.raw() + 16));
+        unsafe {
+            let fake = vm.heap.ptr_to_raw(wide_ptr).add(16) as *mut StringInlineCell;
+            (*fake).header = CellHeader::new(CellKind::StringInline, 0, 0, 4);
+            (*fake).hash = 0;
+            (*fake).byte_len = 4;
+            core::ptr::copy_nonoverlapping(b"fake".as_ptr(), (fake as *mut u8).add(16), 4);
+        }
+
+        // Prime & repeatedly inspect head/mid/tail strings, forged interior pointer, and Promise.
+        let t0 = Instant::now();
+        for _ in 0..5_000 {
+            assert_eq!(vm.as_ascii_str(head), Some("item-0-payload"));
+            assert_eq!(vm.as_ascii_str(mid), Some("item-25000-payload"));
+            assert_eq!(vm.as_ascii_str(tail), Some("item-49999-payload"));
+            assert_eq!(vm.as_ascii_str(forged_interior), None);
+            assert_eq!(
+                vm.promise_status(prom),
+                Some(PromiseStatus::Fulfilled(Value::from_i32(42)))
+            );
+        }
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "25,000 host inspections over 50k+ live cells took {:?}, expected O(1) latency",
+            t0.elapsed()
+        );
+    }
 }

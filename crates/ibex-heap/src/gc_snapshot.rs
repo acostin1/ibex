@@ -396,6 +396,7 @@ impl Heap {
         self.old_limit = old_start + self.old_space_size;
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
+        self.live_cells.get_mut().reset_all(self.nursery_start, old_start);
         self.remembered.clear();
         self.remembered_charged_bytes = 0;
         self.remembered_overflow = false;
@@ -571,9 +572,10 @@ impl Heap {
     /// Validate that `ptr` starts an actual live cell on an exact 8-byte cell boundary inside
     /// the active template, nursery, or old semi-space.
     ///
-    /// Walks the containing active region from its start using `checked_cell_byte_size`, proving
-    /// `ptr` is not an interior offset inside another cell's payload, and returns
-    /// `(cell_ptr, aligned_cell_bytes)` on an exact boundary match.
+    /// Uses a lazy per-region live-cell start bitmap (incrementally extended with
+    /// `checked_cell_byte_size`, cleared on GC/reset/restore/poison) plus an O(1) header
+    /// re-verification on the matched offset, proving `ptr` is not an interior offset inside
+    /// another cell's payload and returning `(cell_ptr, aligned_cell_bytes)` on an exact match.
     pub fn validate_live_cell_with_nursery(
         &self,
         ptr: HeapPtr32,
@@ -593,27 +595,28 @@ impl Heap {
         };
         let nursery_lim = live_np.min(self.nursery_end);
         let old_start = self.active_old_start();
-        let (region_start, region_end) = if off >= 8 && off < self.template_ptr {
-            (8u32, self.template_ptr)
-        } else if off >= self.nursery_start && off < nursery_lim {
-            (self.nursery_start, nursery_lim)
-        } else if off >= old_start && off < self.old_ptr {
-            (old_start, self.old_ptr)
-        } else {
-            return None;
-        };
         let base = self.cage.base_ptr() as *const u8;
-        let mut cur = region_start;
-        while cur <= off && cur < region_end {
-            let rem = (region_end - cur) as usize;
-            let p = unsafe { base.add(cur as usize) };
-            let step = unsafe { crate::cell::checked_cell_byte_size(p, rem)? };
-            if cur == off {
-                return Some((p, step));
-            }
-            cur = cur.checked_add(u32::try_from(step).ok()?)?;
+        unsafe {
+            self.live_cells.borrow_mut().validate_in_regions(
+                base,
+                self.template_ptr,
+                self.nursery_start,
+                nursery_lim,
+                old_start,
+                self.old_ptr,
+                off,
+            )
         }
-        None
+    }
+
+    /// Backwards-compatible alias for [`Self::validate_live_cell_with_nursery`].
+    #[inline]
+    pub fn try_ptr_to_raw_with_nursery(
+        &self,
+        ptr: HeapPtr32,
+        live_nursery_ptr: u32,
+    ) -> Option<(*const u8, usize)> {
+        self.validate_live_cell_with_nursery(ptr, live_nursery_ptr)
     }
 }
 
