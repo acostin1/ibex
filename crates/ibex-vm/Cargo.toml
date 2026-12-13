@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["laser-vm-simd"]
 intl = ["dep:ibex-intl"]
 web-apis = []
 shared-memory = ["ibex-heap/shared-memory"]
+laser-arith-dispatch = []
+laser-vm-simd = []
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
@@ -18,7 +20,7 @@ ibex-intl = { path = "../ibex-intl", optional = true }
 
 [build-dependencies]
 cc = "1"
-ibex-bc = { path = "../ibex-bc" }
+ibex-bc = { path = "../ibex-bc", default-features = false }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

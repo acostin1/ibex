@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["laser-seam"]
 serde = ["dep:serde"]
 compile = ["dep:ibex-compile"]
+laser-seam = []
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
@@ -20,6 +21,9 @@ serde = { version = "1", default-features = false, features = ["alloc"], optiona
 ibex-compile = { path = "../ibex-compile" }
 ibex-web-core = { path = "../ibex-web-core" }
 serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+cc = "1"
 
 [[example]]
 name = "bench_embed"

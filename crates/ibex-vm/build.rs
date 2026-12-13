@@ -74,11 +74,18 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_cell_layout.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
+    println!("cargo:rerun-if-changed=src/laser/dispatch_arith_laser.h");
+    println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
+    println!("cargo:rerun-if-changed=src/laser/vm_simd.c");
+    println!("cargo:rerun-if-changed=src/laser/vm_simd_avx2.c");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_USE");
+    println!("cargo:rerun-if-env-changed=IBEX_LASER_ARITH_DISPATCH");
     println!("cargo:rerun-if-env-changed=IBEX_C_ASSERTS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_FUZZING");
 
     // @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — OUT_DIR ISA header
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
@@ -139,7 +146,15 @@ fn main() {
         build.flag_if_supported("-Werror=implicit-function-declaration");
         build.flag_if_supported("-Wno-unused-parameter");
         build.flag_if_supported("-Wno-initializer-overrides");
-        build.flag_if_supported("-fomit-frame-pointer");
+        let is_fuzzing = env::var_os("CARGO_CFG_FUZZING").is_some();
+        if is_fuzzing {
+            build.flag_if_supported("-fno-omit-frame-pointer");
+            if has_clang {
+                build.flag("-fsanitize=fuzzer-no-link,address");
+            }
+        } else {
+            build.flag_if_supported("-fomit-frame-pointer");
+        }
         // @ref LLP 0028.000#22-__cprover__-aware-ibex_assert-for-kernel-owned-state-only-dispatch_cell_layouth — enable IBEX_ASSERT in debug or IBEX_C_ASSERTS=1
         let enable_c_asserts = env::var("PROFILE").as_deref() == Ok("debug")
             || env::var_os("IBEX_C_ASSERTS").is_some_and(|v| v != "0" && !v.is_empty());
@@ -155,6 +170,16 @@ fn main() {
         if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");
+        }
+        let laser_arith = env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_some()
+            || env::var("IBEX_LASER_ARITH_DISPATCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        if laser_arith {
+            build.include("src/laser");
+            build.define("IBEX_LASER_ARITH_DISPATCH", "1");
+            build.flag_if_supported("-Wno-parentheses-equality");
+            build.flag_if_supported("-Wno-unused-function");
         }
         if let Some(ref gen_path) = pgo_gen {
             if gen_path.ends_with(".profraw") {
@@ -197,5 +222,43 @@ fn main() {
         build.file("src/dispatch_aot_helpers.c");
         configure_common(&mut build, "-O3");
         build.compile("ibex_dispatch");
+    }
+
+    // Optional Laser v2 portable `v128`/`v256` SIMD kernels (`--symbol-prefix ibex_vm_simd_`, plus
+    // Two-TU x86_64 AVX2 companion `vm_simd_avx2.c` compiled with `-mavx2` / `/arch:AVX2`!).
+    // Skipped under Miri (`CARGO_CFG_MIRI`) so Miri CI runs strictly safe Rust SWAR!
+    if env::var_os("CARGO_CFG_MIRI").is_none()
+        && env::var_os("CARGO_FEATURE_LASER_VM_SIMD").is_some()
+    {
+        let mut simd_build = cc::Build::new();
+        simd_build.file("src/laser/vm_simd.c").include("src/laser");
+        configure_common(&mut simd_build, "-O3");
+        simd_build
+            .flag_if_supported("-std=c11")
+            .flag_if_supported("-fno-strict-aliasing")
+            .flag_if_supported("-fno-fast-math")
+            .flag_if_supported("-Wno-parentheses-equality")
+            .flag_if_supported("-Wno-unused-function");
+        simd_build.compile("ibex_vm_simd_laser");
+
+        if target_arch == "x86_64" {
+            let mut avx2_build = cc::Build::new();
+            avx2_build
+                .file("src/laser/vm_simd_avx2.c")
+                .include("src/laser");
+            configure_common(&mut avx2_build, "-O3");
+            avx2_build
+                .flag_if_supported("-std=c11")
+                .flag_if_supported("-fno-strict-aliasing")
+                .flag_if_supported("-fno-fast-math")
+                .flag_if_supported("-Wno-parentheses-equality")
+                .flag_if_supported("-Wno-unused-function");
+            if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                avx2_build.flag("/arch:AVX2");
+            } else {
+                avx2_build.flag("-mavx2");
+            }
+            avx2_build.compile("ibex_vm_simd_avx2_laser");
+        }
     }
 }

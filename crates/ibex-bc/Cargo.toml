@@ -4,5 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["laser-bc-stage1"]
+laser-bc-stage1 = []
+laser-bc-verify = ["laser-bc-stage1"]
+
 [dependencies]
 ibex-value = { path = "../ibex-value" }
+
+[build-dependencies]
+cc = "1"
