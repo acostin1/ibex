@@ -200,49 +200,6 @@ impl<'a> Lower<'_, '_, 'a> {
         self.statements_non_hoisted(statements)
     }
 
-    /// Lower a non-module top-level script body, preserving ES2024 script-wide
-    /// function hoisting and returning `false` when a trailing expression or
-    /// directive completion value was emitted via `Ret`.
-    pub fn lower_script_body(&mut self, program: &Program<'a>) -> Result<bool> {
-        if self.analysis.is_cjs || !program.source_type.is_script() {
-            self.statements(&program.body)?;
-            return Ok(true);
-        }
-        self.hoist_statements(&program.body)?;
-        let idx = program.body.iter().rposition(|s| {
-            !matches!(
-                s,
-                Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_)
-            )
-        });
-        match idx {
-            Some(i) if matches!(program.body[i], Statement::ExpressionStatement(_)) => {
-                if let Statement::ExpressionStatement(e) = &program.body[i] {
-                    self.statements_non_hoisted(&program.body[..i])?;
-                    let val = self.expr(&e.expression)?;
-                    self.statements_non_hoisted(&program.body[i + 1..])?;
-                    self.emit(Opcode::Ret, &[val]);
-                    return Ok(false);
-                }
-                Ok(true)
-            }
-            None if !program.directives.is_empty() => {
-                // Directive-only classic script (e.g. `"done";` or `"use strict"; "done";`):
-                // Oxc stores string-literal prologue directives in `program.directives`.
-                self.statements_non_hoisted(&program.body)?;
-                let last = program.directives.last().unwrap();
-                let val = self.alloc()?;
-                self.string_wtf8(val, last.expression.value.as_bytes());
-                self.emit(Opcode::Ret, &[val]);
-                Ok(false)
-            }
-            _ => {
-                self.statements_non_hoisted(&program.body)?;
-                Ok(true)
-            }
-        }
-    }
-
     fn function_declaration(&mut self, function: &Function<'a>) -> Result<()> {
         let value = self.alloc()?;
         self.closure(
@@ -305,7 +262,11 @@ impl<'a> Lower<'_, '_, 'a> {
         match statement {
             Statement::EmptyStatement(_) | Statement::DebuggerStatement(_) => {}
             Statement::ExpressionStatement(e) => {
-                self.discard_expression(&e.expression)?;
+                if let Some(comp) = self.completion_reg {
+                    self.expr_into(&e.expression, comp)?;
+                } else {
+                    self.discard_expression(&e.expression)?;
+                }
             }
             Statement::VariableDeclaration(d) => self.variable(d)?,
             Statement::FunctionDeclaration(f) if f.body.is_some() => {
@@ -353,25 +314,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 let value = self.expr(&t.argument)?;
                 self.emit(Opcode::Throw, &[value]);
             }
-            Statement::IfStatement(e) => {
-                if let Some(alternate) = &e.alternate {
-                    let otherwise = self.ir.label();
-                    let end = self.ir.label();
-                    self.branch_condition(&e.test, otherwise, false)?;
-                    self.release(mark);
-                    self.stmt(&e.consequent)?;
-                    self.ir.jump(end);
-                    self.ir.bind(otherwise);
-                    self.stmt(alternate)?;
-                    self.ir.bind(end);
-                } else {
-                    let end = self.ir.label();
-                    self.branch_condition(&e.test, end, false)?;
-                    self.release(mark);
-                    self.stmt(&e.consequent)?;
-                    self.ir.bind(end);
-                }
-            }
+            Statement::IfStatement(e) => self.if_statement(e, mark)?,
             Statement::WhileStatement(e) => self.while_loop(&e.test, &e.body, false)?,
             Statement::DoWhileStatement(e) => self.while_loop(&e.test, &e.body, true)?,
             Statement::ForStatement(e) => self.for_loop(e)?,
@@ -669,6 +612,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let discriminant = self.expr(&statement.discriminant)?;
+        self.reset_completion();
         let spill_mark = self.spill_mark();
         let disc_slot = if self.is_resumable()
             && statement
@@ -837,12 +781,14 @@ impl<'a> Lower<'_, '_, 'a> {
             });
         }
         self.ir.bind(start);
+        self.reset_completion();
         self.block(&statement.block)?;
         self.ir.jump(normal);
         self.ir.bind(try_end);
         if let Some(handler) = &statement.handler {
             self.ir.bind(caught);
             self.ir.handler(start, try_end, caught, exception);
+            self.reset_completion();
             if let Some(scope) = handler.scope_id.get() {
                 self.enter_scope(scope)?;
             }
@@ -894,7 +840,18 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.jump(final_entry);
             self.ir.bind(final_entry);
             let context = self.finalizers.pop().unwrap();
+            let saved_comp = if let Some(comp) = self.completion_reg {
+                let s = self.alloc()?;
+                self.mov(s, comp);
+                self.emit(Opcode::LoadUndef, &[comp]);
+                Some((comp, s))
+            } else {
+                None
+            };
             self.block(finalizer)?;
+            if let Some((comp, s)) = saved_comp {
+                self.mov(comp, s);
+            }
             let kind_val = if let Some(slot) = kind_slot {
                 let r = self.alloc()?;
                 self.load_spill(r, slot)?;
@@ -959,6 +916,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let iterable = self.expr(&statement.right)?;
+        self.reset_completion();
         let (fast_arr, iterator, next, done) = if !self.is_resumable() {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
@@ -1201,6 +1159,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let spill_mark = self.spill_mark();
         let object = self.expr(&statement.right)?;
+        self.reset_completion();
         let end = self.ir.label();
         self.branch_nullish(object, end)?;
         let keys = self.enumerable_keys(object)?;

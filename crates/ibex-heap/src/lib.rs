@@ -33,8 +33,8 @@ pub use cell::{
     FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN, FLAG_TA_CUSTOM_PROTO,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
     SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
-    TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, closure_size,
-    double_array_size, object_size, string_inline_size, sv_array_size,
+    TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, checked_cell_byte_size,
+    closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
@@ -1036,5 +1036,103 @@ mod tests {
         let tpl = [0u8; 13];
         let old = [0u8; 16];
         assert!(heap.restore_snapshot_regions(&tpl, false, &old, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn validate_live_cell_rejects_forged_interior_headers_and_stale_pointers() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+
+        // Allocate a live `StringInlineCell` with a 64-byte payload and plant a forged,
+        // 8-byte-aligned `StringInlineCell` header inside its payload bytes.
+        let outer_len = 64usize;
+        let outer = heap.alloc_gc(string_inline_size(outer_len), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(outer) as *mut StringInlineCell;
+            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, outer_len as u32);
+            (*p).hash = 0;
+            (*p).byte_len = outer_len as u32;
+            let payload = (p as *mut u8).add(core::mem::size_of::<StringInlineCell>());
+            core::ptr::write_bytes(payload, b'x', outer_len);
+            // Plant a valid-looking StringInlineCell header at +16 (8-byte aligned interior offset).
+            let forged = payload as *mut StringInlineCell;
+            (*forged).header = CellHeader::new(CellKind::StringInline, 0, 0, 4);
+            (*forged).hash = 0;
+            (*forged).byte_len = 4;
+            core::ptr::copy_nonoverlapping(b"fake".as_ptr(), payload.add(16), 4);
+        }
+        let interior = HeapPtr32::new(outer.raw() + 16);
+
+        // Live boundary succeeds; forged interior header, unaligned, null, and OOB fail closed.
+        let (raw, sz) = heap
+            .validate_live_cell_with_nursery(outer, heap.nursery_ptr)
+            .expect("outer live cell must validate");
+        assert_eq!(raw, heap.ptr_to_raw(outer) as *const u8);
+        assert_eq!(sz, string_inline_size(outer_len));
+        assert!(heap.validate_live_cell_with_nursery(interior, heap.nursery_ptr).is_none());
+        assert!(heap.validate_live_cell_with_nursery(HeapPtr32::NULL, heap.nursery_ptr).is_none());
+        let unaligned_ptr: HeapPtr32 = unsafe { core::mem::transmute(outer.raw() + 4) };
+        assert!(
+            heap.validate_live_cell_with_nursery(unaligned_ptr, heap.nursery_ptr)
+                .is_none()
+        );
+        assert!(
+            heap.validate_live_cell_with_nursery(
+                HeapPtr32::new(heap.nursery_ptr),
+                heap.nursery_ptr,
+            )
+            .is_none()
+        );
+
+        // Simulate a live C-side bump-allocated cell above `heap.nursery_ptr`.
+        let c_off = heap.nursery_ptr;
+        let c_ptr = HeapPtr32::new(c_off);
+        let c_sz = string_inline_size(3) as u32;
+        unsafe {
+            let p = heap.cage_base().add(c_off as usize) as *mut StringInlineCell;
+            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, 3);
+            (*p).hash = 0;
+            (*p).byte_len = 3;
+            core::ptr::copy_nonoverlapping(b"abc".as_ptr(), (p as *mut u8).add(16), 3);
+        }
+        assert!(heap.validate_live_cell_with_nursery(c_ptr, c_off).is_none());
+        assert!(heap.validate_live_cell_with_nursery(c_ptr, c_off + c_sz).is_some());
+
+        // Promote `outer` to old space via minor GC, then flip semi-spaces via major GC.
+        roots.0.push(Value::from_string(outer));
+        heap.collect_minor(&mut roots).unwrap();
+        let old1 = roots.0[0].as_ptr().unwrap();
+        assert!(heap.validate_live_cell_with_nursery(outer, heap.nursery_ptr).is_none());
+        assert!(heap.validate_live_cell_with_nursery(old1, heap.nursery_ptr).is_some());
+        assert!(
+            heap.validate_live_cell_with_nursery(
+                HeapPtr32::new(old1.raw() + 16),
+                heap.nursery_ptr,
+            )
+            .is_none()
+        );
+
+        heap.collect_major(&mut roots).unwrap();
+        let old2 = roots.0[0].as_ptr().unwrap();
+        assert!(heap.validate_live_cell_with_nursery(old1, heap.nursery_ptr).is_none());
+        assert!(heap.validate_live_cell_with_nursery(old2, heap.nursery_ptr).is_some());
+
+        // Poisoned heap rejects all cells.
+        heap.poison();
+        assert!(heap.validate_live_cell_with_nursery(old2, heap.nursery_ptr).is_none());
+
+        // `checked_cell_byte_size` rejects truncated, forwarded, and poisoned/unknown headers.
+        let trunc = [0u8; 4];
+        assert!(unsafe { checked_cell_byte_size(trunc.as_ptr(), trunc.len()) }.is_none());
+        let mut bad_hdr = CellHeader::new(CellKind::BoxedDouble, FLAG_FORWARDED, 0, 0);
+        assert!(
+            unsafe { checked_cell_byte_size(&bad_hdr as *const CellHeader as *const u8, 16) }
+                .is_none()
+        );
+        bad_hdr = CellHeader { meta: 0xDE, extra: 0 };
+        assert!(
+            unsafe { checked_cell_byte_size(&bad_hdr as *const CellHeader as *const u8, 16) }
+                .is_none()
+        );
     }
 }

@@ -33,6 +33,7 @@ impl<'a> Lower<'_, '_, 'a> {
         body: &Statement<'a>,
         do_first: bool,
     ) -> Result<()> {
+        self.reset_completion();
         let mark = self.mark();
         let top = self.ir.label();
         let step = self.ir.label();
@@ -187,6 +188,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.release(mark);
         }
+        self.reset_completion();
         self.clone_loop_cells(statement)?;
         let labels = std::mem::take(&mut self.pending_labels);
         let end = self.ir.label();

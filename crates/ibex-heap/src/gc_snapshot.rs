@@ -567,6 +567,54 @@ impl Heap {
         #[cfg(feature = "shared-memory")]
         assert_eq!(sum_atomic, self.shared_atomic_bytes, "post-major shared_atomic_bytes desync");
     }
+
+    /// Validate that `ptr` starts an actual live cell on an exact 8-byte cell boundary inside
+    /// the active template, nursery, or old semi-space.
+    ///
+    /// Walks the containing active region from its start using `checked_cell_byte_size`, proving
+    /// `ptr` is not an interior offset inside another cell's payload, and returns
+    /// `(cell_ptr, aligned_cell_bytes)` on an exact boundary match.
+    pub fn validate_live_cell_with_nursery(
+        &self,
+        ptr: HeapPtr32,
+        live_nursery_ptr: u32,
+    ) -> Option<(*const u8, usize)> {
+        let off = ptr.raw();
+        if self.is_poisoned() || ptr.is_null() || (off & 7) != 0 {
+            return None;
+        }
+        let live_np = if live_nursery_ptr >= self.nursery_start
+            && live_nursery_ptr <= self.nursery_end
+            && (live_nursery_ptr & 7) == 0
+        {
+            live_nursery_ptr.max(self.nursery_ptr)
+        } else {
+            self.nursery_ptr
+        };
+        let nursery_lim = live_np.min(self.nursery_end);
+        let old_start = self.active_old_start();
+        let (region_start, region_end) = if off >= 8 && off < self.template_ptr {
+            (8u32, self.template_ptr)
+        } else if off >= self.nursery_start && off < nursery_lim {
+            (self.nursery_start, nursery_lim)
+        } else if off >= old_start && off < self.old_ptr {
+            (old_start, self.old_ptr)
+        } else {
+            return None;
+        };
+        let base = self.cage.base_ptr() as *const u8;
+        let mut cur = region_start;
+        while cur <= off && cur < region_end {
+            let rem = (region_end - cur) as usize;
+            let p = unsafe { base.add(cur as usize) };
+            let step = unsafe { crate::cell::checked_cell_byte_size(p, rem)? };
+            if cur == off {
+                return Some((p, step));
+            }
+            cur = cur.checked_add(u32::try_from(step).ok()?)?;
+        }
+        None
+    }
 }
 
 struct RelocateVisitor { src_start: u32, src_end: u32, dst_start: u32 }

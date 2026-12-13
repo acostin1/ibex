@@ -793,7 +793,72 @@ fn classic_script_returns_trailing_expression_completion_value() {
     assert_eq!(run_entry(&strict_dir_with_fn), "done");
 
     let strict_decl = compile_source("\"use strict\"; const x = 1;", &script_opts).unwrap();
-    assert_eq!(run_entry(&strict_decl), "undefined");
+    assert_eq!(run_entry(&strict_decl), "use strict");
+
+    // Trailing var/let/const/class declarations have empty completion and preserve the
+    // preceding expression's value while still running all initializer side effects.
+    let trailing_var = compile_source("40 + 2; var unused;", &script_opts).unwrap();
+    assert_eq!(run_entry(&trailing_var), "42");
+
+    let trailing_var_side_effect = compile_source(
+        "globalThis.se = 0; 40 + 2; var x = (globalThis.se = 7, 99); let y = (globalThis.se += 3, 1); const z = (globalThis.se += 2, 2);",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&trailing_var_side_effect), "42");
+
+    let trailing_class_side_effect = compile_source(
+        "40 + 2; class C { static { globalThis.cls = 1; } }",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&trailing_class_side_effect), "42");
+
+    let trailing_block_and_try = compile_source(
+        "99; try { 40 + 2; var u = 1; } finally { 77; }",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&trailing_block_and_try), "42");
+
+    let if_empty_resets = compile_source("42; if (true) { var u = 1; }", &script_opts).unwrap();
+    assert_eq!(run_entry(&if_empty_resets), "undefined");
+
+    let if_false_resets = compile_source("42; if (false) { 1; }", &script_opts).unwrap();
+    assert_eq!(run_entry(&if_false_resets), "undefined");
+
+    let loop_completion = compile_source(
+        "99; for (var i = 0; i < 3; i++) { i + 40; var u = i; }",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&loop_completion), "42");
+
+    let switch_completion = compile_source(
+        "99; switch (1) { case 1: 42; var u = 1; break; }",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&switch_completion), "42");
+
+    let labeled_finally_abrupt = compile_source(
+        "99; lbl: { try { 1; } finally { 42; break lbl; } }",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&labeled_finally_abrupt), "42");
+
+    let ts_script_opts = CompileOptions {
+        is_script: true,
+        is_typescript: true,
+        ..CompileOptions::default()
+    };
+    let ts_ns_trailing = compile_source(
+        "40 + 2; namespace N { export const v = 99; 123; }",
+        &ts_script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&ts_ns_trailing), "42");
 
     let mod_opts = CompileOptions {
         is_script: false,
@@ -803,6 +868,8 @@ fn classic_script_returns_trailing_expression_completion_value() {
     };
     let mod_bytes = compile_source("const x = 19; const y = 23; x + y;", &mod_opts).unwrap();
     assert_eq!(run_entry(&mod_bytes), "undefined");
+    let mod_var_bytes = compile_source("40 + 2; var unused;", &mod_opts).unwrap();
+    assert_eq!(run_entry(&mod_var_bytes), "undefined");
 }
 
 #[test]

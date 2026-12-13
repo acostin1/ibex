@@ -752,62 +752,15 @@ impl Vm {
     }
 
     /// Borrow the UTF-8 contents of an ASCII JS string without allocating (`None` for non-strings,
-    /// poisoned heaps, invalid pointers, or non-ASCII / two-byte strings).
+    /// poisoned heaps, invalid/non-boundary pointers, invalid backing storage, or non-ASCII /
+    /// two-byte strings).
     #[inline]
     pub fn as_ascii_str(&self, v: Value) -> Option<&str> {
         if self.heap.is_poisoned() || !v.is_string() {
             return None;
         }
         let ptr = v.as_ptr()?;
-        let (raw, rem) = self
-            .heap
-            .try_ptr_to_raw_with_nursery(ptr, self.state.nursery_ptr)?;
-        let hdr = unsafe { *(raw as *const CellHeader) };
-        let bytes = match hdr.kind() {
-            Some(CellKind::StringInline) => {
-                if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0
-                    || rem < core::mem::size_of::<ibex_heap::StringInlineCell>()
-                {
-                    return None;
-                }
-                let sc = unsafe { &*(raw as *const ibex_heap::StringInlineCell) };
-                let payload_off = core::mem::size_of::<ibex_heap::StringInlineCell>();
-                let byte_len = sc.byte_len as usize;
-                if rem.saturating_sub(payload_off) < byte_len {
-                    return None;
-                }
-                unsafe { core::slice::from_raw_parts(raw.add(payload_off), byte_len) }
-            }
-            Some(CellKind::StringExternal) => {
-                if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0
-                    || rem < core::mem::size_of::<ibex_heap::StringExternalCell>()
-                {
-                    return None;
-                }
-                let (b, is_two_byte, _, _) = unsafe { crate::string::string_parts(&self.heap, ptr) };
-                if is_two_byte {
-                    return None;
-                }
-                b
-            }
-            Some(CellKind::StringSlice) => {
-                if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0
-                    || rem < core::mem::size_of::<ibex_heap::StringSliceCell>()
-                {
-                    return None;
-                }
-                let (b, is_two_byte, _, _) = unsafe { crate::string::string_parts(&self.heap, ptr) };
-                if is_two_byte {
-                    return None;
-                }
-                b
-            }
-            _ => return None,
-        };
-        if !bytes.is_ascii() {
-            return None;
-        }
-        core::str::from_utf8(bytes).ok()
+        crate::host_inspect::validated_ascii_str(&self.heap, ptr, self.state.nursery_ptr)
     }
 
     /// Read the realm's `performance.timeOrigin` in UTC epoch milliseconds (lazily latched on
@@ -865,27 +818,7 @@ impl Vm {
     /// Inspect the current settlement state and result of a JS `Promise` without invoking JS.
     /// Returns `None` if `val` is not a live `Promise` object in this VM's heap.
     pub fn promise_status(&self, val: Value) -> Option<PromiseStatus> {
-        let ptr = val.as_ptr().filter(|_| val.is_object())?;
-        let (raw, rem) = self
-            .heap
-            .try_ptr_to_raw_with_nursery(ptr, self.state.nursery_ptr)?;
-        let hdr = unsafe { *(raw as *const CellHeader) };
-        if hdr.kind() != Some(CellKind::Promise)
-            || rem < core::mem::size_of::<ibex_heap::PromiseCell>()
-        {
-            return None;
-        }
-        let pr = unsafe { &*(raw as *const ibex_heap::PromiseCell) };
-        match hdr.aux() {
-            crate::promise::PROMISE_PENDING => Some(PromiseStatus::Pending),
-            crate::promise::PROMISE_FULFILLED => {
-                Some(PromiseStatus::Fulfilled(self.unpack_small_value(pr.result)))
-            }
-            crate::promise::PROMISE_REJECTED => {
-                Some(PromiseStatus::Rejected(self.unpack_small_value(pr.result)))
-            }
-            _ => None,
-        }
+        crate::host_inspect::validated_promise_status(&self.heap, val, self.state.nursery_ptr)
     }
 
     /// If `val` is a rejected `Promise`, return its rejection reason `Value`.
