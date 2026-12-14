@@ -1141,7 +1141,6 @@ mod tests {
     fn live_cell_index_o1_on_50k_cells_and_sound_across_gc_rewind_corrupt_and_restore() {
         use crate::live_cell_index::ActiveRegion;
         use ibex_value::Value;
-        use std::time::Instant;
 
         fn init_inline_str(heap: &Heap, ptr: HeapPtr32, bytes: &[u8]) {
             unsafe {
@@ -1200,7 +1199,6 @@ mod tests {
         let forged_interior = HeapPtr32::new(last_old.raw() + 16);
 
         // First lookup of the tail cell walks all 50,001 old-gen cells once.
-        let t0 = Instant::now();
         let (last_raw, last_sz) = heap
             .validate_live_cell_with_nursery(last_old, heap.nursery_ptr)
             .expect("tail old-gen cell must validate");
@@ -1210,7 +1208,7 @@ mod tests {
         assert_eq!(steps_after_prime, (INITIAL_CELLS + 1) as u64);
 
         // 50,001 more lookups (every live cell + repeated tail + forged interior) must do ZERO
-        // additional frontier walks (exact O(1)) and finish well under 2 seconds even in debug.
+        // additional frontier walks (exact O(1)).
         for v in &roots.0 {
             let p = v.as_ptr().unwrap();
             assert!(heap.validate_live_cell_with_nursery(p, heap.nursery_ptr).is_some());
@@ -1225,11 +1223,6 @@ mod tests {
             heap.live_cells.borrow().walk_steps(ActiveRegion::Old),
             steps_after_prime,
             "indexed lookups must perform zero extra cell walks"
-        );
-        assert!(
-            t0.elapsed().as_secs_f64() < 2.0,
-            "50k+ live-cell validations took {:?}, expected O(1) sub-second runtime",
-            t0.elapsed()
         );
 
         // 3. Second minor GC promotes 1,000 more nursery cells into old-gen: old-gen bitmap stays

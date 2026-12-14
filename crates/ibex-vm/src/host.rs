@@ -751,9 +751,17 @@ impl Vm {
         self.host_env.rng = rng;
     }
 
-    /// Borrow the UTF-8 contents of an ASCII JS string without allocating (`None` for non-strings,
-    /// poisoned heaps, invalid/non-boundary pointers, invalid backing storage, or non-ASCII /
-    /// two-byte strings).
+    /// Borrow the UTF-8 contents of an ASCII JS string without copying its bytes (`None` for
+    /// non-strings, poisoned heaps, invalid/non-boundary pointers, invalid backing storage, or
+    /// non-ASCII / two-byte strings).
+    ///
+    /// A cold lookup walks preceding unindexed cells in the region and may allocate or grow the
+    /// per-region live-cell start bitmap (1 bit per 8-byte word, ~1/64 of walked bytes, via
+    /// fallible reservation). Once a region is indexed up to `v`, warm lookups do not allocate or
+    /// walk preceding cells; they perform O(1) header validation and scan the borrowed bytes for
+    /// ASCII. A sliced string validates its parent too, which may extend the parent's region
+    /// index. Further allocations past the frontier or GC/reset/restore invalidation can incur
+    /// the cold cost again (retained bitmap capacity is reused across GC cycles).
     #[inline]
     pub fn as_ascii_str(&self, v: Value) -> Option<&str> {
         if self.heap.is_poisoned() || !v.is_string() {

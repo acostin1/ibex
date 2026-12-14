@@ -608,16 +608,6 @@ impl Heap {
             )
         }
     }
-
-    /// Backwards-compatible alias for [`Self::validate_live_cell_with_nursery`].
-    #[inline]
-    pub fn try_ptr_to_raw_with_nursery(
-        &self,
-        ptr: HeapPtr32,
-        live_nursery_ptr: u32,
-    ) -> Option<(*const u8, usize)> {
-        self.validate_live_cell_with_nursery(ptr, live_nursery_ptr)
-    }
 }
 
 struct RelocateVisitor { src_start: u32, src_end: u32, dst_start: u32 }
